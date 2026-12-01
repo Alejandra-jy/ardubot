@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>ArduBot · Mando</title>
+<style>
+  * { box-sizing: border-box; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; overflow: hidden; overscroll-behavior: none; }
+  body { background: #11151c; color: #eef2f7; font-family: -apple-system, system-ui, sans-serif;
+         display: flex; flex-direction: column;
+         padding: max(12px, env(safe-area-inset-top)) max(14px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left)); }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  #estado { font-size: 14px; color: #93a1b5; }
+  button { font: inherit; font-weight: 600; border: 0; border-radius: 12px; padding: 12px 18px; color: #fff; background: #2f6fed; }
+  main { flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: space-evenly; gap: 10px; }
+  .panel { width: 100%; max-width: 360px; display: flex; flex-direction: column; gap: 12px; }
+  #distancia { text-align: center; font-size: 40px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  #aviso { text-align: center; font-size: 14px; min-height: 18px; color: #ffb020; }
+  #base { position: relative; flex: none; width: min(72vw, 40vh, 300px); aspect-ratio: 1; border-radius: 50%;
+          background: #1c2330; border: 2px solid #34405a; touch-action: none; }
+  #palanca { position: absolute; left: 50%; top: 50%; width: 38%; aspect-ratio: 1; border-radius: 50%;
+             background: #2f6fed; transform: translate(-50%, -50%); pointer-events: none; box-shadow: 0 6px 18px #0008; }
+  label { font-size: 14px; color: #93a1b5; display: flex; flex-direction: column; gap: 6px; }
+  input[type=range] { width: 100%; height: 32px; }
+  #parar { background: #d93a3a; font-size: 18px; padding: 16px; }
+  @media (orientation: landscape) {
+    main { flex-direction: row; justify-content: space-around; }
+    .panel { max-width: 300px; }
+    #base { width: min(40vw, 68vh, 300px); }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div><strong>ArduBot</strong><div id="estado">Sin conectar</div></div>
+  <button id="conectar">Conectar</button>
+</header>
+<main>
+  <div id="base" aria-label="Joystick"><div id="palanca"></div></div>
+  <div class="panel">
+    <div id="distancia">-- cm</div>
+    <div id="aviso"></div>
+    <label><span>Velocidad máxima: <b id="valorVel">80</b> %</span>
+      <input id="velocidad" type="range" min="40" max="100" step="5" value="80"></label>
+    <button id="parar">PARAR</button>
+  </div>
+</main>
+<script>
+const SERVICIO = 0xFFE0, CARACTERISTICA = 0xFFE1;  // JDY-23 / HM-10
+const PWM_MINIMO = 90;     // por debajo, los motores TT zumban sin girar
+const ZONA_MUERTA = 0.12;
+const PERIODO_MS = 100;    // el Arduino se para solo si deja de recibir
+
+const $ = id => document.getElementById(id);
+let dispositivo = null, canal = null, ocupado = false, x = 0, y = 0, dedo = null, buffer = '';
+
+try { const v = localStorage.getItem('vel'); if (v) $('velocidad').value = v; } catch (e) {}
+$('valorVel').textContent = $('velocidad').value;
+$('velocidad').oninput = e => {
+  $('valorVel').textContent = e.target.value;
+  try { localStorage.setItem('vel', e.target.value); } catch (err) {}
+};
+
+/* ---------- Joystick ---------- */
+const base = $('base'), palanca = $('palanca');
+
+function mover(ev) {
+  const r = base.getBoundingClientRect(), radio = r.width / 2;
+  let dx = (ev.clientX - r.left - radio) / radio;
+  let dy = (ev.clientY - r.top - radio) / radio;
+  const m = Math.hypot(dx, dy);
+  if (m > 1) { dx /= m; dy /= m; }
+  x = dx; y = -dy;
+  palanca.style.left = (50 + dx * 32) + '%';
+  palanca.style.top = (50 + dy * 32) + '%';
+}
+
+function soltar() {
+  dedo = null; x = y = 0;
+  palanca.style.left = palanca.style.top = '50%';
+  enviar();
+}
+
+base.addEventListener('pointerdown', ev => {
+  if (dedo !== null) return;
+  dedo = ev.pointerId;
+  try { base.setPointerCapture(dedo); } catch (e) {}
+  mover(ev); enviar();
+});
+base.addEventListener('pointermove', ev => { if (ev.pointerId === dedo) mover(ev); });
+['pointerup', 'pointercancel', 'lostpointercapture'].forEach(t =>
+  base.addEventListener(t, ev => { if (ev.pointerId === dedo) soltar(); }));
+$('parar').addEventListener('pointerdown', soltar);
+document.addEventListener('visibilitychange', () => { if (document.hidden) soltar(); });
+document.addEventListener('touchmove', ev => { if (ev.target.type !== 'range') ev.preventDefault(); }, { passive: false });
+
+/* ---------- Mezcla joystick -> motores (-255..255) ---------- */
+function motores() {
+  if (Math.hypot(x, y) < ZONA_MUERTA) return [0, 0];
+  const giro = x * 0.75;                     // giro algo más suave que el avance
+  let i = y + giro, d = y - giro;
+  const escala = Math.max(1, Math.abs(i), Math.abs(d));
+  const maximo = 255 * $('velocidad').value / 100;
+  return [i, d].map(v => {
+    v /= escala;
+    if (Math.abs(v) < 0.08) return 0;
+    return Math.round(Math.sign(v) * (PWM_MINIMO + Math.abs(v) * (maximo - PWM_MINIMO)));
+  });
+}
+
+/* ---------- Bluetooth ---------- */
+async function enviar() {
+  if (!canal || ocupado) return;
+  ocupado = true;
+  const [i, d] = motores();
+  const datos = new TextEncoder().encode(`M${i},${d}\n`);
+  try {
+    if (canal.properties && canal.properties.writeWithoutResponse && canal.writeValueWithoutResponse)
+      await canal.writeValueWithoutResponse(datos);
+    else
+      await canal.writeValue(datos);
+  } catch (e) { console.warn('Envío fallido', e); }
+  ocupado = false;
+}
+setInterval(enviar, PERIODO_MS);
+
+function recibir(ev) {
+  buffer += new TextDecoder().decode(ev.target.value);
+  const lineas = buffer.split('\n');
+  buffer = lineas.pop().slice(-40);
+  for (const linea of lineas) {
+    const m = /^D(\d+),([01])\s*$/.exec(linea);
+    if (!m) continue;
+    $('distancia').textContent = m[1] === '0' ? 'Libre' : m[1] + ' cm';
+    $('aviso').textContent = m[2] === '1' ? 'Obstáculo delante: avance bloqueado' : '';
+  }
+}
+
+function desconectado() {
+  canal = null; ocupado = false; buffer = '';
+  $('estado').textContent = 'Sin conectar';
+  $('conectar').textContent = 'Conectar';
+  $('distancia').textContent = '-- cm';
+  $('aviso').textContent = '';
+}
+
+$('conectar').onclick = async () => {
+  if (dispositivo && dispositivo.gatt.connected) { dispositivo.gatt.disconnect(); return; }
+  if (!navigator.bluetooth) {
+    $('estado').textContent = 'Este navegador no tiene Bluetooth';
+    alert('Safari y Chrome del iPhone no permiten Bluetooth. Abre esta página con la app Bluefy.');
+    return;
+  }
+  try {
+    $('estado').textContent = 'Buscando…';
+    dispositivo = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: [SERVICIO] });
+    dispositivo.addEventListener('gattserverdisconnected', desconectado);
+    $('estado').textContent = 'Conectando…';
+    const servidor = await dispositivo.gatt.connect();
+    const servicio = await servidor.getPrimaryService(SERVICIO);
+    const c = await servicio.getCharacteristic(CARACTERISTICA);
+    try {
+      c.addEventListener('characteristicvaluechanged', recibir);
+      await c.startNotifications();
+    } catch (e) { console.warn('Sin notificaciones', e); }
+    canal = c;
+    $('estado').textContent = 'Conectado a ' + (dispositivo.name || 'robot');
+    $('conectar').textContent = 'Desconectar';
+  } catch (e) {
+    if (dispositivo && dispositivo.gatt.connected) dispositivo.gatt.disconnect();
+    desconectado();
+    if (e.name !== 'NotFoundError') $('estado').textContent = 'Error: ' + e.message;
+  }
+};
+</script>
+</body>
+</html>
