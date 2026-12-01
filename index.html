@@ -154,7 +154,7 @@ $('conectar').onclick = async () => {
   }
   try {
     $('estado').textContent = 'Buscando…';
-    dispositivo = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: [SERVICIO] });
+    dispositivo = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICIO] }] });
     dispositivo.addEventListener('gattserverdisconnected', desconectado);
     $('estado').textContent = 'Conectando…';
     const servidor = await dispositivo.gatt.connect();
@@ -170,7 +170,7 @@ $('conectar').onclick = async () => {
   } catch (e) {
     if (dispositivo && dispositivo.gatt.connected) dispositivo.gatt.disconnect();
     desconectado();
-    if (e.name !== 'NotFoundError') $('estado').textContent = 'Error: ' + e.message;
+    if (e.name !== 'NotFoundError') $('estado').textContent = 'Error: ' + (e.message || e.name || String(e));
   }
 };
 </script>
